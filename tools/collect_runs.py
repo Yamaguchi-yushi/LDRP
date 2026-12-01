@@ -70,7 +70,7 @@ T_ENV_RE = re.compile(r"t_env:\s*(\d+)\s*/\s*(\d+)")
 T_ENV_ALT_RE = re.compile(r"t_env:\s*(\d+)\s*\|")
 # LaRe モデル名の 1 区間: "Safe_map_8x5_2agents_10.0M" -> ("8x5", "2", None, "10.0")
 # 2026-11 からはステップ欄が「開始-終了」: "..._2agents_0.0M-10.0M" -> ("8x5", "2", "0.0", "10.0")
-# (design/lare_train_start_step.md)。開始の無い古い名前は開始 0 として読む
+# (design/implemented/lare_train_start_step.md)。開始の無い古い名前は開始 0 として読む
 LARE_SEG_RE = re.compile(r"map_(.+?)_(\d+)agents_(?:([\d.]+)M-)?([\d.]+)M")
 
 
@@ -85,7 +85,7 @@ ENV_KEY_RE = re.compile(r"drp(_safe)?-(\d+)agent_(.+?)-v\d")
 
 # method_tag (評価用モデルのファイル名に入る条件ラベル) の既定ルール。
 # 「事前学習した LaRe モデルを使ったか」で dbct / safe を分ける。
-# 非 Safe 環境で学習したモデルは design/multi_seed_eval.md の運用に合わせて "unsafe"。
+# 非 Safe 環境で学習したモデルは design/implemented/multi_seed_eval.md の運用に合わせて "unsafe"。
 # 別の軸で分けたくなったら collect_config.yaml の method_tag_by_lare_mode で上書きする
 DEFAULT_METHOD_TAG_BY_LARE_MODE = {
     "pretrained": "dbct",
@@ -736,9 +736,24 @@ def scan_run_dir(run_dir, machine, root_tag, tail_bytes, repo=None, model_index=
             if run.get("status") == "RUNNING" else None)
     rec["proc_state"] = (None if proc is None else
                          "stopped" if proc["stat"].startswith("T") else "running")
+    # "gone": sacred は RUNNING なのに、学習を回しているはずのこのマシンにプロセスが無い
+    # (止めた・落ちた)。derive が heartbeat の 90 分を待たずに stalled にする。
+    # 走査しているマシンと run のマシンが同じとき (hostname が一致) だけ判定する。別のマシンの
+    # results を写して走査していると、そこにプロセスが無いのは当然なので
+    if (proc is None and run.get("status") == "RUNNING" and _PROC_CACHE.get("ok")
+            and host.get("hostname") and host.get("hostname") == _this_hostname()):
+        rec["proc_state"] = "gone"
     pos = batch_position(proc)
     rec["batch_pos"], rec["batch_total"], rec["batch_pid"] = pos if pos else (None, None, None)
     return rec
+
+
+def _this_hostname():
+    import socket
+    try:
+        return socket.gethostname()
+    except OSError:
+        return None
 
 
 def root_tag_of_run(run_dir):
@@ -752,7 +767,8 @@ def root_tag_of_run(run_dir):
 # Ctrl-Z で一時停止すると sacred の heartbeat も止まるので、90 分後には「停止 (stalled)」
 # と区別できなくなる。ps の状態 (T = stopped) を見て「一時停止中」と判定する。
 # sacred の run.json に pid は残らないので、起動時刻と起動引数で run とプロセスを結ぶ
-_PROC_CACHE = {"t": 0.0, "procs": None, "ppid": {}}
+PROC_GONE_MIN = 20          # proc_state "gone" の run を stalled にするまでの、最後の heartbeat からの分
+_PROC_CACHE = {"t": 0.0, "procs": None, "ppid": {}, "ok": False}
 PS_MAIN_RE = re.compile(r"^(?:\S*/)?python[0-9.]*\s+(?:-\S+\s+)*\S*main\.py\b")
 
 
@@ -769,8 +785,9 @@ def _training_procs(ttl=30.0):
         out = subprocess.check_output(["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,stat=,lstart=,args="],
                                       stderr=subprocess.DEVNULL,
                                       env=dict(os.environ, LC_ALL="C", LANG="C"))
+        ok = True
     except (OSError, subprocess.CalledProcessError):
-        out = b""
+        out, ok = b"", False
     ppid_of = {}                  # 全プロセスの pid -> 親 pid (train.py までたどるため)
     for line in out.decode("utf-8", "replace").splitlines():
         tok = line.split(None, 8)
@@ -786,7 +803,8 @@ def _training_procs(ttl=30.0):
         except ValueError:
             started = None
         procs.append({"pid": pid, "stat": stat, "start": started, "args": args})
-    _PROC_CACHE.update(t=now, procs=procs, ppid=ppid_of)
+    # ok: ps が読めたか。読めなかったとき「プロセスが無い」と取り違えないため (proc_state の "gone")
+    _PROC_CACHE.update(t=now, procs=procs, ppid=ppid_of, ok=ok and bool(ppid_of))
     return procs
 
 
@@ -1550,14 +1568,14 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
                           else "scratch(frozen)")
     # デコーダの更新を遅らせた run (env_args.lare_path_train_start_step > 0) は、
     # setting に " 10M-20M" (開始-この run の長さ) のように付ける。付けないと遅らせない run と同じ条件に数えられる
-    # (design/lare_train_start_step.md)。固定して使うだけの run (pretrained) では意味が無いので付けない
+    # (design/implemented/lare_train_start_step.md)。固定して使うだけの run (pretrained) では意味が無いので付けない
     st_m = lare_train_start_m(env) if env.get("use_lare_path") else 0.0
     if st_m > 0 and d["lare_mode"] != "pretrained":
         end_m = d.get("group_m") or round((d.get("t_max") or 0) / 1e6)
         d["setting"] = "%s %gM-%gM" % (d["setting"], st_m, end_m)
     # LaRe-Path の評価関数の版 (env_args.lare_path_factor_version)。版 1 (今まで) は
     # 表記を変えない。2 以降は setting に " F2" のように付け、LaRe なしの run や
-    # 版 1 の run と同じ条件に数えられないようにする (design/lare_factor_versions.md)
+    # 版 1 の run と同じ条件に数えられないようにする (design/implemented/lare_factor_versions.md)
     fver = int(env.get("lare_path_factor_version") or 1) if env.get("use_lare_path") else 1
     d["lare_factor_version"] = fver
     if fver != 1:
@@ -1584,7 +1602,12 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
         d["task_arrival"] = str(env.get("task_arrival") or "")
 
     # task assign 列
-    d["task_assign"] = "PPO" if cfg.get("train_task_assigner") else ""
+    # 経路と同時に学習した割当器。epymarl の task_assigner_algo (2026-11-30〜。無い run は PPO) で見分ける。
+    # 見分けないと REDA の run が PPO の条件に数えられ、回収したモデルにも _ppo_ の名前が付く
+    if cfg.get("train_task_assigner"):
+        d["task_assign"] = "REDA" if str(cfg.get("task_assigner_algo") or "ppo").lower() == "reda" else "PPO"
+    else:
+        d["task_assign"] = ""
 
     d["dynamic_agents"] = bool(env.get("use_dynamic_agents"))
     # 元の管理表の reassign 列 (T/F)
@@ -1642,6 +1665,12 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
         # 同じ条件を二重に投入してしまう
         if rec.get("proc_state") == "stopped":
             d["state"] = "running"
+        # 学習のプロセスがもう無い (止めた・落ちた)。heartbeat の 90 分を待たずに stalled にする。
+        # ただし最後の heartbeat から PROC_GONE_MIN 分は待つ (起動直後でプロセス一覧と sacred が
+        # ずれる・GPU2 は heartbeat が 15 分おき)
+        if (rec.get("proc_state") == "gone" and last is not None
+                and obs - last > timedelta(minutes=PROC_GONE_MIN)):
+            d["state"] = "stalled"
     else:
         d["state"] = "unknown"
 
@@ -5060,13 +5089,16 @@ def quick_check(conf, hosts, cache_path, tail_bytes, timeout, stale, tag_map,
                 rec = scan_run_dir(d, label, root_tag_of_run(d), tail_bytes,
                                    repo=None, model_index=None)
                 if rec is not None:
-                    fresh.append(rec)
+                    fresh.append(stamp_observed([rec], now_utc(), "local")[0])
             continue
         recs, err = collect_ssh(host, tail_bytes, timeout, verbose,
                                 only_dirs=dirs, multiplex=True)
         if err:
             sys.stderr.write("[quick] %s: %s\n" % (label, err))
-        fresh.extend(recs)
+        # 観測した時刻を刻む (2026-11-30)。刻まないと、この軽い問い合わせで書いた記録の状態判定が
+        # 「今」と比べることになり、接続が切れてから 90 分 (stale_minutes) で走っている run が
+        # stalled (停止・更新なし) に化ける。刻めば、切れている間は最後に見えた時点の判定のまま凍る
+        fresh.extend(stamp_observed(recs, now_utc(), "ssh"))
 
     if not fresh:
         return 0
