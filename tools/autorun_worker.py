@@ -201,6 +201,12 @@ def take_jobs(s):
                 job["result"] = kill_train(job["target"])
             else:
                 (start_train if kind == "train" else start_eval)(s, job)
+                if kind == "train":
+                    # 同じ回の take_standby で数えるため。起動した直後は main.py がまだ立ち上がって
+                    # おらず running_trains() に出ないので、数えないと上限を超えて控えからも起動する
+                    # (2026-12-01 黒: q198 + 白が入れた q199 + 控えの q213 で 3 本になった)
+                    algo = str(job.get("algo") or "?").lower()
+                    s.setdefault("just_started", {})[algo] = s.get("just_started", {}).get(algo, 0) + 1
             job["started_at"] = AR.now_utc().isoformat()
             log("started %s (%s)" % (job["id"], job.get("kind")))
         except Exception as e:
@@ -286,6 +292,8 @@ def take_standby(s, wake=None):
     if meta_at is None or (now - meta_at).total_seconds() > float(meta.get("lease_sec") or 86400):
         return                              # 控えが古すぎる (白がその後で別のマシンに入れたかもしれない)
     run = running_trains()
+    for algo, n in (s.get("just_started") or {}).items():   # この回に inbox から起動した分 (take_jobs)
+        run[algo] = run.get(algo, 0) + n
     if sum(run.values()) >= int(meta.get("max_train") or 0):
         return
     caps = meta.get("max_train_by_algo") or {}
