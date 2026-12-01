@@ -197,6 +197,8 @@ def take_jobs(s):
                 job["result"] = git_pull(s)
             elif kind == "stop":
                 job["result"] = stop_eval(job["target"])
+            elif kind == "kill_train":
+                job["result"] = kill_train(job["target"])
             else:
                 (start_train if kind == "train" else start_eval)(s, job)
             job["started_at"] = AR.now_utc().isoformat()
@@ -354,6 +356,42 @@ def stop_eval(target):
     for pid in pids:
         os.kill(pid, 15)
     return "sent SIGTERM to %s (running test.py children keep going)" % ", ".join(str(x) for x in pids)
+
+
+def kill_train(target):
+    """学習のジョブ target (例 q73_黒_1121232753) のプロセスを全部止める (司令塔の `autorun.py kill-train`).
+
+    学習を終えたのに終了処理で固まって残ったプロセスの片付け用 (2026-12-01: 黒に CPU 0% の
+    main.py が 11/21 から残っていた)。司令塔は「学習が終わった依頼」にしかこの指示を出さない。
+    止めるもの: autorun_train.py (引数にこのジョブのファイル) と、その子 (caffeinate・main.py)。
+    """
+    p = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace")
+    key = "jobs/%s.json" % target
+    rows = []
+    for line in p.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            rows.append((int(parts[0]), int(parts[1]), parts[2]))
+    # 親: 先頭が python で autorun_train.py とこのジョブのファイルを引数に持つもの
+    roots = [pid for pid, _, args in rows
+             if os.path.basename(args.split()[0]).startswith("python")
+             and "autorun_train.py" in args and key in args and pid != os.getpid()]
+    if not roots:
+        return "no process for %s" % target
+    kill = set(roots)
+    grew = True
+    while grew:                                  # 子・孫をたどる
+        grew = False
+        for pid, ppid, _ in rows:
+            if ppid in kill and pid not in kill:
+                kill.add(pid)
+                grew = True
+    for pid in sorted(kill, reverse=True):       # 子から先に
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    return "sent SIGTERM to %s" % ", ".join(str(x) for x in sorted(kill))
 
 
 # git pull で手元の版を優先するファイル (マシンごとに書き換えて使うもの)。
