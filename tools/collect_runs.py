@@ -48,7 +48,7 @@ DEFAULT_MODEL_SUBDIRS = (
 # config.json から拾うキー (これ以外は捨ててメモリと転送量を抑える)
 CFG_KEYS = (
     "name", "seed", "t_max", "env", "label", "checkpoint_path", "use_cuda",
-    "train_task_assigner", "test_interval", "save_model_interval",
+    "train_task_assigner", "task_assigner", "test_interval", "save_model_interval",
     "batch_size_run", "runner",
 )
 ENV_KEYS = (
@@ -1604,8 +1604,24 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
     # task assign 列
     # 経路と同時に学習した割当器。epymarl の task_assigner_algo (2026-11-30〜。無い run は PPO) で見分ける。
     # 見分けないと REDA の run が PPO の条件に数えられ、回収したモデルにも _ppo_ の名前が付く
-    if cfg.get("train_task_assigner"):
-        d["task_assign"] = "REDA" if str(cfg.get("task_assigner_algo") or "ppo").lower() == "reda" else "PPO"
+    # 2026-12-02: REDA の jumpstart なし (epymarl の reda_jumpstart: none) は REDA-NOJS、
+    # 学習しない hungarian で経路を学習した run (train_task_assigner なし + task_assigner_algo: hungarian) は HUNGARIAN。
+    # reda_jumpstart が空の run は、そのマシンの src/config/default.yaml の値 (既定 hungarian) なので REDA に数える
+    # 2026-12-03〜: epymarl の task_assigner キー 1 つ (tp / hungarian / ppo / reda / reda_nojs / iql) で選ぶ。
+    # このキーがある run はそれで決める。無い run (それより前) は下の古いキーで見分ける
+    ta = str(cfg.get("task_assigner") or "").lower()
+    algo_ta = str(cfg.get("task_assigner_algo") or "").lower()
+    if ta:
+        d["task_assign"] = {"tp": "", "hungarian": "HUNGARIAN", "ppo": "PPO", "reda": "REDA",
+                            "reda_nojs": "REDA-NOJS", "iql": "IQL"}.get(ta, ta.upper())
+    elif cfg.get("train_task_assigner"):
+        if algo_ta == "reda":
+            d["task_assign"] = ("REDA-NOJS" if str(cfg.get("reda_jumpstart") or "").lower() == "none"
+                                else "REDA")
+        else:
+            d["task_assign"] = "PPO"
+    elif algo_ta == "hungarian":
+        d["task_assign"] = "HUNGARIAN"
     else:
         d["task_assign"] = ""
 
@@ -2623,7 +2639,7 @@ def render_status(rows, batches=None, max_rows=3):
 DASH_CFG_KEYS = ("t_max", "lr", "gamma", "batch_size", "buffer_size", "hidden_dim",
                  "mixer", "epsilon_anneal_time", "target_update_interval_or_tau",
                  "use_rnn", "obs_agent_id", "obs_last_action", "standardise_rewards",
-                 "batch_size_run", "runner", "train_task_assigner")
+                 "batch_size_run", "runner", "train_task_assigner", "task_assigner")
 DASH_ENV_KEYS = ("key", "time_limit", "state_repre_flag", "use_lare_path",
                  "use_lare_path_training", "use_pretrained_lare_path",
                  "pretrained_lare_path_model_name", "use_finetuning_lare_path",
@@ -3037,7 +3053,8 @@ def eval_model_stem(d):
         parts.append(d["method_tag"])
     assign = (d.get("task_assign") or "").strip()
     if assign and assign.upper() != "TP":       # TP は既定なので付けない
-        parts.append(assign.lower())
+        # REDA-NOJS -> reda_nojs (test.py の割当器名・policy.py の model_stem と同じ綴り)
+        parts.append(assign.lower().replace("-", "_"))
     if d.get("dynamic_agents"):
         parts.append("dyn")
     # reassign_tag。再割当ありで学習した run は "reassign" にして、再割当なしの

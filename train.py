@@ -35,6 +35,7 @@ for i in range(num_runs):
     #algとmap，実行step数確認，drp_envのpbs用の変更箇所
     #iql,aoba00,16050000,unsafe
     command = (
+        # f'CUDA_VISIBLE_DEVICES="" '      # GPU を使うアルゴリズム (MAPPO など) を CPU で実行するときだけコメントを外す
         f'python src/epymarl/src/main.py --config=qmix --env-config=gymma '
         f'with env_args.time_limit=500 '
         f't_max=20050000 ' 
@@ -79,35 +80,12 @@ for i in range(num_runs):
         f'env_args.randomize_initial_active=False '
         f'env_args.min_active_agents=1 '
         f'env_args.max_active_agents=7 '
-        # 同時学習
-        f'train_task_assigner=False '
+        # タスク割当器
+        f'task_assigner=tp '               # "tp" / "hungarian" / "ppo" / "reda" / "reda_nojs" / "iql"
+        f'reda_jumpstart="hungarian" '     # REDA の初期割当器 (hungarian / tp / none)
+        f'reda_jumpstart_frac=0.2 '        # REDA の初期割当器の割合 (0.0〜1.0)(学習全体 t_max に対する割合)
+        f'reda_noise_frac=0.2 '            # REDA の割当器のQ値のノイズの割合 (0.0〜1.0)(学習全体 t_max に対する割合)
         )
-
-    # GPUを使用するMARLアルゴリズムをCPUで実行する場合
-    # command = (
-    #     f'CUDA_VISIBLE_DEVICES="" '
-    #     f'python src/epymarl/src/main.py --config=mappo --env-config=gymma '
-    #     f'with env_args.time_limit=500 '
-    #     f't_max=100050000 '
-    #     f'env_args.key="drp_env:drp_safe-7agent_map_aoba00-v2" '
-    #     f'env_args.state_repre_flag="onehot_fov" '
-    #     f'env_args.use_lare_path=False '
-    #     f'env_args.use_lare_path_training=True '
-    #     f'env_args.use_pretrained_lare_path=True '
-    #     f'env_args.pretrained_lare_path_model_name="FT_QMIX_PATH_Safe_map_8x5_2agents_10.0M_Safe_map_aoba00_2agents_5.0M_checkpoint.pth" '
-    #     f'env_args.use_finetuning_lare_path=False '
-    #     f'env_args.finetuning_lare_path_model_name="QMIX_PATH_Safe_map_8x5_2agents_5.0M_checkpoint.pth" '
-    #     f'env_args.allow_reassign_before_pickup=False '
-    #     f'env_args.task_arrival="bernoulli" '   # 'fixed' or 'bernoulli' or 'mmpp'
-    #     f'env_args.task_density=0.3 '
-    #     f'env_args.task_p_high=0.8 '
-    #     f'env_args.task_p_low=0.1 '
-    #     f'env_args.task_switch_prob=0.01 '
-    #     f'env_args.use_dynamic_agents=False '
-    #     f'env_args.randomize_initial_active=False '
-    #     f'env_args.min_active_agents=2 '
-    #     f'env_args.max_active_agents=5 '
-    #     )
 
     proc = subprocess.Popen(command, shell=True)
     running_processes.append(proc)

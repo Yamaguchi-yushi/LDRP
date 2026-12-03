@@ -162,6 +162,31 @@ local_results_path: "results"
 seed: 0
 eval_seed: 0
 
+# --- REDA タスク割り当ての学習 / 保存
+reda_hidden_dim: 64
+reda_lr: 0.0005
+reda_gamma: 0.99
+reda_epsilon_start: 1.0 # Q値にノイズを入れて探索を促進する割合
+reda_epsilon_finish: 0.0
+reda_epsilon_anneal_time: 300000
+reda_jumpstart: "hungarian"  # REDA の初期割当器 (hungarian / tp / none)
+reda_jumpstart_epsilon_start: 1.0 # 学習の手本として最適化手法を使う割合
+reda_jumpstart_epsilon_finish: 0.0
+reda_jumpstart_epsilon_anneal_time: 300000
+reda_buffer_size: 500000 # 50万ステップ分貯める
+reda_min_buffer: 1000
+reda_batch_size: 256
+reda_updates_per_call: 8
+reda_tau: 0.01
+reda_double_q: True
+reda_grad_norm_clip: 10.0
+reda_standardise_rewards: True
+save_reda_task_model: True
+reda_task_save_interval: 500000
+reda_checkpoint_path: ""
+reda_load_step: 0
+
+
 
 
 # =============================================================================

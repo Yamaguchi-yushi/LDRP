@@ -667,23 +667,33 @@ def template_for(req, cond, dash, recs, by_id):
             env["lare_path_factor_version"] = int(ver)
     # --set 名前=値: 雛形の env_args を上書き (台数の違う条件を作るときの env の key など)
     env.update(req.get("set") or {})
-    # 割当器 (--assigner): 経路と同時に学習する割当器を替える。epymarl の train_task_assigner と
-    # task_assigner_algo (REDA の差し替えコード design/reda_integration.md §10 で足すキー)。
-    # ppo / tp では task_assigner_algo を書かない (キーが無い古いコードのマシンでも動くように)
+    # 割当器: epymarl の task_assigner キー 1 つで選ぶ (tp / hungarian / ppo / reda / reda_nojs / iql。
+    # design/reda_integration.md §10.8。2026-12-03〜)。epymarl の run.py がここから train_task_assigner などを作る。
+    # 古いキー (train_task_assigner / task_assigner_algo) は epymarl の default.yaml から消えたので、
+    # 雛形 (古い run の config) に残っていたら task_assigner に読み替えて外す (残すと sacred が ConfigAddedError で止める)。
+    # --assigner があればそれを優先する
+    cfg = dict(base.get("cfg") or {})
+    old_train = cfg.pop("train_task_assigner", None)
+    old_algo = str(cfg.pop("task_assigner_algo", None) or "").lower()
+    if "task_assigner" not in cfg:
+        if old_train:
+            if old_algo == "reda":
+                name = "reda_nojs" if str(cfg.get("reda_jumpstart") or "").lower() == "none" else "reda"
+            else:
+                name = "ppo"
+        elif old_algo == "hungarian":
+            name = "hungarian"
+        else:
+            name = "tp"
+        cfg["task_assigner"] = name
     assigner = (req.get("assigner") or "").lower()
-    cfg_over = {}
-    if assigner == "tp":
-        cfg_over = {"train_task_assigner": False}
-    elif assigner == "ppo":
-        cfg_over = {"train_task_assigner": True}
-    elif assigner == "reda":
-        cfg_over = {"train_task_assigner": True, "task_assigner_algo": "reda"}
+    if assigner:
+        cfg["task_assigner"] = assigner
+    if str(cfg.get("reda_jumpstart") or "").lower() == "none":
+        # 古い REDA-NOJS の書き方 (reda_jumpstart: none)。今は task_assigner=reda_nojs が手本を外す
+        cfg.pop("reda_jumpstart", None)
     # 学習の長さ: --like の条件と章の t_max が違えば、章の長さにする (端数 50000 などは雛形のまま)。
     # 例: 10M の章の run を雛形に、15M の章 (デコーダの更新を 5M から始める追加学習) を出すとき (2026-11-27)
-    cfg = dict(base.get("cfg") or {})
-    if assigner:
-        cfg.pop("task_assigner_algo", None)
-        cfg.update(cfg_over)
     want = (cond or {}).get("t_max_m")
     if want and cfg.get("t_max"):
         t = int(cfg["t_max"])
@@ -767,6 +777,14 @@ def build_train_command(h, rec):
     algo = cfg.get("name")
     defaults = remote_defaults(h, algo)
     denv = defaults.get("env_args") or {}
+    if "task_assigner" in cfg and "task_assigner" not in defaults:
+        # host のコードが task_assigner キー (2026-12-03〜) より古い。tp はキーを書かなければ同じ挙動
+        # (古いコードの既定 = TP) なので外す。ほかの割当器は古いコードでは選べないので止める
+        if str(cfg["task_assigner"]).lower() != "tp":
+            raise RuntimeError("%s's code has no task_assigner key (needed for %s); run sync-code first"
+                               % (h["label"], cfg["task_assigner"]))
+        cfg = dict(cfg)
+        cfg.pop("task_assigner")
     skip = {"seed", "env_args", "name", "env"}
     # t_max はダッシュボードの条件判定に要るので、既定値と同じでも必ず書く
     over = [(k, v) for k, v in sorted(cfg.items())
@@ -931,21 +949,49 @@ def eval_jobs(req, conds, dash, finished, python):
                             exec_reassign=req.get("reassign"), finished=finished, python=python)
 
 
-def sync_eval_code(h):
-    """評価のコードを host の eval_repo に写し、結果を左右するファイルが手元と同じか確かめる."""
+# 評価のコードの写し (2026-12-02〜)。評価のたびに手元の作業中のファイルを送ると、入力途中のコード
+# (REDA の reda.py など) が評価に混ざって評価ごと落ちる (12-01 の q234・q235)。そこで評価で送るのはモデルだけにし、
+# コードは `autorun.py sync-code` を実行したときにだけ、この写しを作って各マシンへ送る
+CODE_FROZEN = os.path.join(STATE, "code_frozen")
+
+
+def frozen_code():
+    """sync-code で作った評価のコードの写しの場所。無ければ止める (黙って作業中のコードを送らない)."""
+    if not os.path.exists(os.path.join(CODE_FROZEN, "test.py")):
+        raise RuntimeError("no evaluation code snapshot yet; run: python tools/autorun.py sync-code")
+    return CODE_FROZEN
+
+
+def push_eval_code(h):
+    """写し (CODE_FROZEN) を host の eval_repo に送る (sync-code のときだけ呼ぶ)."""
+    root = frozen_code()
     if h["local"] and os.path.realpath(h["eval_repo"]) == os.path.realpath(REPO):
         return
     ex = []
     for e in SYNC_EXCLUDES:
         ex += ["--exclude", e]
-    rsync_to(h, [REPO + "/"], h["eval_repo"] + "/", extra=ex)
-    local = eval_code_hashes()
-    files = eval_code_files()
+    rsync_to(h, [root + "/"], h["eval_repo"] + "/", extra=ex)
+    check_eval_code(h)
+
+
+def check_eval_code(h):
+    """host の eval_repo の評価のコードが、写し (sync-code で送ったもの) と同じか確かめる."""
+    if h["local"] and os.path.realpath(h["eval_repo"]) == os.path.realpath(REPO):
+        return
+    root = frozen_code()
+    local = eval_code_hashes(root)
+    files = eval_code_files(root)
     rc, out, _ = run_on(h, "cd %s && md5sum %s" % (shlex.quote(h["eval_repo"]), " ".join(files)))
     remote = dict((l.split()[1], l.split()[0]) for l in out.splitlines() if len(l.split()) == 2)
     bad = [p for p in files if remote.get(p) != local[p]]
     if bad:
-        raise RuntimeError("evaluation code differs on %s after sync: %s" % (h["label"], ", ".join(bad)))
+        raise RuntimeError("evaluation code on %s differs from the snapshot: %s "
+                           "(run: python tools/autorun.py sync-code)" % (h["label"], ", ".join(bad)))
+
+
+def sync_eval_code(h):
+    """評価の投入時: コードは送らず、host のコードが写しと同じかだけ確かめる (2026-12-02〜)."""
+    check_eval_code(h)
 
 
 def eval_code_hashes(root=REPO):
@@ -965,7 +1011,8 @@ def code_bundle(h):
     ex = []
     for e in SYNC_EXCLUDES:
         ex += ["--exclude", e]
-    subprocess.run(["rsync", "-a", "--delete"] + ex + [REPO + "/", stage + "/"], check=True,
+    # 作業中のファイルではなく、sync-code で作った写しから束を作る (2026-12-02〜)
+    subprocess.run(["rsync", "-a", "--delete"] + ex + [frozen_code() + "/", stage + "/"], check=True,
                    capture_output=True, timeout=600)
     m = hashlib.md5()
     for dp, dns, fns in sorted(os.walk(stage)):
@@ -1004,7 +1051,7 @@ def launch_eval(h, req, jobs, n_par, dry_run):
                 drop_put(h, sub, j["name"], src=src)
                 place.append({"src": sub + "/" + j["name"], "dest": rel + "/" + j["name"]})
         drop_put(h, "inbox", job_id + ".json", {
-            "id": job_id, "kind": "eval", "code": "files/" + code, "eval_hashes": eval_code_hashes(),
+            "id": job_id, "kind": "eval", "code": "files/" + code, "eval_hashes": eval_code_hashes(frozen_code()),
             "files": place, "jobs": [dict(j, files=[]) for j in jobs], "n_par": n_par, "host": h["label"]})
         return {"job": job_id, "models": [j["name"] for j in jobs]}
     sync_eval_code(h)
@@ -1703,10 +1750,96 @@ def tick(dry_run=False, verbose=True):
         _tick(dry_run, say)
     finally:
         if not dry_run:
+            try:
+                extra_evals_sync(say)       # 手で起動した別枠の評価のログを集める (例: 5000 ステップの評価)
+            except Exception as e:          # ここで落ちても投入には響かせない
+                say("[autorun] extra evals: %s: %s" % (type(e).__name__, e))
             publish(say)
 
 
 LAST_STATES = {}        # 直近の tick で測ったマシンの状態 (publish で他のマシンに見せる)
+
+
+# ---------------------------------------------------------------------------
+# 手で起動した別枠の評価 (2026-12-03〜)
+# 例: lare_factor の fixed を 1 エピソード 5000 ステップで評価し直す (time_limit を変えた別フォルダで回す)。
+# 依頼 (queue.json) にはしない。条件名が今までの評価と同じなので、logs/ に入れると結果が混ざるため。
+# extra_evals.json に「どこのログを見るか」を書いておくと、tick がログを logs_long/<id>/<マシン>/ に集め、
+# ダッシュボードの依頼欄に「何条件中いくつ終わったか」を 1 行で出す。
+# ---------------------------------------------------------------------------
+EXTRA_EVALS = os.path.join(STATE, "extra_evals.json")
+EXTRA_LOGS = os.path.join(REPO, "logs_long")
+
+
+def _count_results(d):
+    """d の下の評価ログにある [RESULT] の (条件名, モデル) の数 (同じものを 2 回数えない)."""
+    seen = set()
+    for root, _, files in os.walk(d):
+        for f in files:
+            if not f.endswith(".txt"):
+                continue
+            try:
+                with open(os.path.join(root, f), encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("[RESULT]"):
+                            kv = dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
+                            seen.add((kv.get("condition"), kv.get("model")))
+            except OSError:
+                pass
+    return len(seen)
+
+
+def extra_evals_sync(say):
+    """別枠の評価のログを手元に集め、終わった条件の数を extra_evals.json に書く (tick から呼ぶ)."""
+    evs = load_json(EXTRA_EVALS, [])
+    changed = False
+    for ev in evs:
+        if ev.get("status") == "done":
+            continue
+        total = 0
+        for src in ev.get("sources") or []:
+            dest = os.path.join(EXTRA_LOGS, ev["id"], src["label"])
+            os.makedirs(dest, exist_ok=True)
+            remote = ("%s:%s/" % (src["ssh"], src["logs"].rstrip("/"))) if src.get("ssh") else src["logs"].rstrip("/") + "/"
+            cmd = ["rsync", "-a" + ("z" if src.get("ssh") else ""), "--include", "*/", "--include", "*.txt",
+                   "--exclude", "*", remote, dest + "/"]
+            if src.get("ssh"):
+                cmd[2:2] = ["-e", "ssh -o BatchMode=yes -o ConnectTimeout=10"]
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120)
+                if p.returncode != 0:
+                    say("[autorun] extra eval %s: cannot copy logs from %s: %s"
+                        % (ev["id"], src["label"], p.stderr.strip()[-200:]))
+            except (subprocess.TimeoutExpired, OSError) as e:
+                say("[autorun] extra eval %s: cannot copy logs from %s: %s" % (ev["id"], src["label"], e))
+            n = _count_results(dest)
+            if src.get("n_done") != n:
+                src["n_done"] = n
+                changed = True
+            total += n
+        if ev.get("n_done") != total:
+            ev["n_done"] = total
+            changed = True
+        if total >= int(ev.get("n_cond") or 0) > 0:
+            ev["status"] = "done"
+            changed = True
+            say("[autorun] extra eval %s finished (%d conditions)" % (ev["id"], total))
+    if changed:
+        save_json(EXTRA_EVALS, evs)
+
+
+def extra_evals_summary():
+    """ダッシュボードの依頼欄に出す、別枠の評価の行 (summary から呼ぶ)."""
+    out = []
+    for ev in load_json(EXTRA_EVALS, []):
+        srcs = ev.get("sources") or []
+        out.append({"id": ev["id"], "kind": "eval", "extra": True, "status": "open" if ev.get("status") != "done" else "done",
+                    "title": ev.get("title"), "n_cond": ev.get("n_cond"), "n_done": ev.get("n_done") or 0,
+                    "models": ev.get("models"), "created": ev.get("created"), "info": ev.get("note"),
+                    "hosts": [s["label"] for s in srcs if (s.get("n_done") or 0) < int(s.get("n_cond") or 0)]
+                             or [s["label"] for s in srcs],
+                    "standby": [], "machines": [s["label"] for s in srcs]})
+    return out
 
 
 def _tick(dry_run, say):
@@ -2053,6 +2186,14 @@ def _tick(dry_run, say):
                     room = min(room, int(st["cpu_free"] // ec))
                 return max(0, room)
             cand = [h for h in allowed if eval_room(h) > 0]
+            # 小さい評価はこの PC (白) で、大きい評価は GPU などで回す (2026-12-02 ユーザー指示)。
+            # 大小は条件の数 (モデル数 x 到着 x 実行時 reassign) で決める。境目は collect_config.yaml の
+            # autorun_eval_local_max_cond (既定 24 = 2 モデル分。白 3 並列で約 2 時間)
+            n_need = sum(j["n_cond"] for j in u["jobs"])
+            if n_need > int(conf.get("autorun_eval_local_max_cond") or 24):
+                cand = [x for x in cand if not x["local"]]
+            elif any(x["local"] for x in cand):
+                cand = [x for x in cand if x["local"]]
             if not cand:
                 continue
             # 優先度 (eval_priority) の最も高い段の中で、空きが多く速いマシン
@@ -2389,13 +2530,19 @@ def summary(limit_closed=0):
     q = load_queue()
     led = ledger()
     out = []
+    # 依頼 id -> 控え (待機リスト) に載せているマシン。ダッシュボードで「まだ起動していないが、どこで回る予定か」を出す
+    sb = {}
+    for lab, rec in load_json(STANDBY_STATE, {}).items():
+        for j in rec.get("jobs") or []:
+            if lab not in sb.setdefault(j.get("req"), []):
+                sb[j.get("req")].append(lab)
     # [-0:] はリスト全体になるので、0 件のときは明示的に空にする
     closed = [r for r in q if r.get("status") != "open"][-limit_closed:] if limit_closed > 0 else []
     for r in [r for r in q if r.get("status") == "open"] + closed[::-1]:
         mine = [x for x in led if x.get("req") == r["id"]]
         d = {"id": r["id"], "kind": r["kind"], "status": r.get("status"), "note": r.get("note"),
              "cond_text": r.get("cond_text"), "machines": r.get("machines"), "created": r.get("created"),
-             "hosts": sorted(set(x["host"] for x in mine))}
+             "hosts": sorted(set(x["host"] for x in mine)), "standby": sorted(sb.get(r["id"]) or [])}
         if r["kind"] == "train":
             # cond: 計画表の条件 id (cond_id)。ダッシュボードの計画表で、まだ投入していない
             # 分を「予約済み」として枠に出すのに使う
@@ -2407,6 +2554,8 @@ def summary(limit_closed=0):
     conf = load_conf()
     hosts = [{"label": h["label"], "enabled": bool(h.get("enabled")), "max_train": h.get("max_train"),
               "max_eval": h.get("max_eval")} for h in hosts_of(conf)]
+    # 手で起動した別枠の評価 (extra_evals.json) は依頼欄には出さない (2026-12-03 ユーザー指示)。
+    # 結果は学習曲線のページの評価表に、到着率の列 (例 "fixed (5000)") として出る (dashboard/app.py _curve_evals)
     return {"requests": out, "paused": os.path.exists(PAUSE), "hosts": hosts,
             "max_train_total": conf.get("autorun_max_train_total") or 2}
 
@@ -2525,7 +2674,8 @@ def cmd_status(args):
             total_c = sum(x.get("n_cond") or 0 for x in mine)
             hosts = ",".join(sorted(set(x["host"] for x in mine))) or "-"
             print("%s [%s] eval %d models on %s, %d/%d conditions done" % (
-                r["id"], r["status"], len(models), hosts, min(done_c, total_c), total_c))
+                r["id"], r["status"], len(models), hosts,
+                min(done_c, total_c), total_c))
         if r.get("note"):
             print("    note: %s" % r["note"])
     return 0
@@ -2607,6 +2757,43 @@ def cmd_hosts(args):
     print("autorun_max_train_total = %s (training runs autorun keeps running at once, all machines)"
           % (conf.get("autorun_max_train_total") or 2))
     return 0
+
+
+def cmd_sync_code(args):
+    """評価のコードの写しを作り直し、ssh の評価マシン (GPU1・GPU2) へ送る (2026-12-02〜).
+
+    評価の投入ではモデルだけを送るので、評価に関わるコードを変えたらこれを実行する。
+    写しを作る前に、手元のコードが読み込めるか (runner.py の import が通るか) を確かめ、
+    通らなければ写しを更新しない (入力途中のコードを送らない)。
+    共有フォルダのマシン (黒・M2) には、次の評価の投入のときにこの写しから作った束が送られる。
+    """
+    if is_client():
+        print("sync-code works only on the commander")
+        return 1
+    rc = subprocess.run([sys.executable, "-c", "import runner"], cwd=REPO, capture_output=True, text=True)
+    if rc.returncode != 0:
+        print("the working tree does not import (snapshot not updated):\n" + rc.stderr.strip()[-1500:])
+        return 1
+    ex = []
+    for e in SYNC_EXCLUDES:
+        ex += ["--exclude", e]
+    os.makedirs(CODE_FROZEN, exist_ok=True)
+    subprocess.run(["rsync", "-a", "--delete"] + ex + [REPO + "/", CODE_FROZEN + "/"], check=True,
+                   capture_output=True, timeout=600)
+    print("snapshot updated: %s" % CODE_FROZEN)
+    hosts = [h for h in hosts_of(load_conf())
+             if not h.get("drop") and h.get("eval_repo") and (args.machines or int(h.get("max_eval") or 0) > 0)]
+    if args.machines:
+        hosts = [h for h in hosts if h["label"] in args.machines]
+    ng = 0
+    for h in hosts:
+        try:
+            push_eval_code(h)
+            print("%-5s evaluation code sent" % h["label"])
+        except Exception as e:
+            ng += 1
+            print("%-5s FAILED: %s" % (h["label"], e))
+    return 1 if ng else 0
 
 
 def cmd_pull(args):
@@ -2733,9 +2920,11 @@ def main(argv=None):
     a.add_argument("--set", action="append", metavar="NAME=VALUE",
                    help="(train, with --like) override an env_args value of the --like runs, e.g. "
                         "--set key=drp_env:drp_safe-2agent_map_8x5-v2 (repeatable)")
-    a.add_argument("--assigner", choices=("tp", "ppo", "reda"),
-                   help="(train, with --like) task assigner trained with the policy, instead of the --like runs' "
-                        "one (sets train_task_assigner / task_assigner_algo; reda needs the REDA code)")
+    a.add_argument("--assigner", choices=("tp", "ppo", "reda", "reda_nojs", "hungarian"),
+                   help="(train, with --like) task assigner used while training the policy, instead of the --like "
+                        "runs' one (sets epymarl's task_assigner; reda needs the "
+                        "REDA code, reda_nojs = REDA without jumpstart, hungarian = fixed Hungarian assignment, not "
+                        "trained)")
     s = sub.add_parser("status", help="show requests")
     s.add_argument("ids", nargs="*")
     s.add_argument("--all", action="store_true", help="include finished / cancelled requests")
@@ -2753,6 +2942,10 @@ def main(argv=None):
     g = sub.add_parser("pull", help="make shared-folder machines (e.g. 黒, M2) run git pull --ff-only")
     g.add_argument("machines", nargs="*", help="host labels (default: all shared-folder machines)")
     g.add_argument("--check", action="store_true", help="show the result of the last pull instead")
+    sc = sub.add_parser("sync-code", help="snapshot the working tree's code and send it to the evaluation "
+                                          "machines (evaluations themselves only send models)")
+    sc.add_argument("--machines", type=lambda s: [x for x in s.split(",") if x], default=None,
+                    help="only these hosts (comma separated; default: ssh hosts with max_eval > 0)")
     st = sub.add_parser("stop", help="stop evaluations launched for these requests (running test.py runs finish)")
     st.add_argument("ids", nargs="+")
     st.add_argument("--machines", type=lambda s: [x for x in s.split(",") if x], default=None,
@@ -2791,6 +2984,8 @@ def _main_locked(args):
         return cmd_hosts(args)
     if args.cmd == "pull":
         return cmd_pull(args)
+    if args.cmd == "sync-code":
+        return cmd_sync_code(args)
     if args.cmd == "stop":
         return cmd_stop(args)
     if args.cmd == "kill-train":
