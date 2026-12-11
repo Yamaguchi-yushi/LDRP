@@ -53,6 +53,7 @@ for i in range(num_runs):
         f'env_args.finetuning_lare_path_model_name="QMIX_PATH_Safe_map_aoba00_5agents_10.0M_checkpoint.pth" '
         f'env_args.allow_reassign_before_pickup=False '
         f'env_args.lare_path_train_start_step={10 * 1_000_000} '
+        f'env_args.lare_path_target="completion" '
         # --- タスク到着のランダム化 (学習用) ---------------------------------
         # True: エピソード毎に bernoulli(p ランダム) / mmpp を引き直す。
         #       1 つの方策を全シナリオで評価するために必要

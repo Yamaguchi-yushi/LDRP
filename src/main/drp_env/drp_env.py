@@ -68,6 +68,7 @@ class DrpEnv(gym.Env):
 			lare_path_save_freq_steps=500_000,
 			lare_path_factor_version=1,	# LaRe-Path の評価関数の版 (src/lare/path/factor_versions.py)
 			lare_path_train_start_step=0,	# デコーダを更新開始するステップ数
+			lare_path_target="return",
 			lare_task_save_freq_steps=500_000,
 			# PBS 互換モード: True にすると待機分岐で current_goal を非 None に保つ
 			# (PBS の path 計画で必要). False にすると SafeEnv の保護が待機 agent
@@ -246,6 +247,10 @@ class DrpEnv(gym.Env):
 		self.lare_path_save_freq_steps = int(lare_path_save_freq_steps)
 		self.lare_path_factor_version = int(lare_path_factor_version)
 		self.lare_path_train_start_step = int(lare_path_train_start_step)
+		if lare_path_target not in ("return", "completion"):
+			raise ValueError(f"lare_path_target must be one of 'return' or 'completion', but got {lare_path_target}")
+		self.lare_path_target = lare_path_target
+		self._lare_prev_completion = 0
 		self.lare_task_save_freq_steps = int(lare_task_save_freq_steps)
 
 		if self.use_lare_path:
@@ -371,7 +376,8 @@ class DrpEnv(gym.Env):
 			return f"FT_{source}_{safe_seg}{map_name}_{agents}agents_{steps}_{suffix}.pth"
 		# 評価関数の版 1 (今まで) は付けない。2 以降は PATH の後ろに F2 のように付ける
 		ver = f"F{self.lare_path_factor_version}_" if self.lare_path_factor_version != 1 else ""
-		return f"{algo}_PATH_{ver}{safe_seg}{map_name}_{agents}agents_{steps}_{suffix}.pth"
+		tc = "TC_" if self.lare_path_target == "completion" else ""
+		return f"{algo}_PATH_{ver}{tc}{safe_seg}{map_name}_{agents}agents_{steps}_{suffix}.pth"
 
 	def _lare_resolve_autosave_path(self):
 		"""Decide the autosave path for the current run.
@@ -523,6 +529,7 @@ class DrpEnv(gym.Env):
 				autosave_path=autosave,
 				save_freq_steps=self.lare_path_save_freq_steps,
 				train_start_step=self.lare_path_train_start_step,
+				target=self.lare_path_target,
 			)
 			self.lare_path_module = LaRePathModule(self, cfg)
 
@@ -879,6 +886,7 @@ class DrpEnv(gym.Env):
 
 		# for tasklist
 		self.task_completion = 0
+		self._lare_prev_completion = 0
 		#print('Environment reset obs: \n', self.obs)
 		# 正規化したtask_completionを計算するため
 		self.active_agent_steps = 0
@@ -1433,7 +1441,13 @@ class DrpEnv(gym.Env):
 					self._lare_current_colliding_pairs,
 				)
 				env_reward_sum = float(sum(ri_array))
-				self.lare_path_module.record_step(factors, env_reward_sum)
+				if self.lare_path_target == "completion":
+					target = float(self.task_completion - self._lare_prev_completion)
+					self._lare_prev_completion = self.task_completion
+				else:
+					target = env_reward_sum
+
+				self.lare_path_module.record_step(factors, target)
 
 				if self.use_lare_path_training and self.lare_path_module.is_trained:
 					proxy = self.lare_path_module.proxy_rewards(factors)
